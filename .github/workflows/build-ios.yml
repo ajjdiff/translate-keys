@@ -1,0 +1,79 @@
+name: Build iPhone app (unsigned IPA)
+
+# Runs when you upload files to the "main" branch, or when you press "Run workflow" by hand.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    # A free Mac with Xcode 27 (free and unlimited for public GitHub repos).
+    runs-on: xcode-27
+    steps:
+      - name: Get the code
+        uses: actions/checkout@v4
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Install XcodeGen (turns project.yml into an Xcode project)
+        run: brew install xcodegen
+
+      - name: Generate the Xcode project
+        run: xcodegen generate
+
+      - name: Build the app without signing
+        run: |
+          set -o pipefail
+          mkdir -p build
+          xcodebuild build \
+            -project TranslateKeys.xcodeproj \
+            -scheme TranslateKeys \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            2>&1 | tee build/xcodebuild.log
+
+      - name: Put the build errors on the summary page
+        if: failure()
+        run: |
+          {
+            echo '### Build errors (paste these to Claude)'
+            echo '```'
+            grep -E "error:" build/xcodebuild.log | sort -u | head -40
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY" || true
+
+      - name: Package the unsigned IPA
+        run: |
+          APP_PATH=$(find build/Build/Products -name "TranslateKeys.app" -type d | head -n 1)
+          test -n "$APP_PATH"
+          echo "Found app: $APP_PATH"
+          echo "Keyboard extension inside the app:"
+          ls "$APP_PATH/PlugIns"
+          test -d "$APP_PATH/PlugIns/TranslateKeysKeyboard.appex"
+          rm -rf Payload
+          mkdir Payload
+          cp -R "$APP_PATH" Payload/
+          zip -qry TranslateKeys.ipa Payload
+          ls -lh TranslateKeys.ipa
+
+      - name: Save the IPA so you can download it
+        uses: actions/upload-artifact@v4
+        with:
+          name: TranslateKeys-unsigned-ipa
+          path: TranslateKeys.ipa
+          retention-days: 14
+
+      - name: Save the full build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build/xcodebuild.log
+          if-no-files-found: ignore
+          retention-days: 7

@@ -1,98 +1,130 @@
 import Foundation
 import Translation
 
-extension String {
-    /// The text without spaces or blank lines at the start and end.
-    var trimmed: String { trimmingCharacters(in: .whitespacesAndNewlines) }
+/// Every way a translation can fail, each with a message that says what to do next.
+enum TranslationFailure: Error {
+    case emptyText
+    case notDownloaded(String)
+    case unsupported
+    case failed(String)
+
+    var message: String {
+        switch self {
+        case .emptyText:
+            return "There's no text to translate yet."
+        case .notDownloaded(let name):
+            return "\(name) isn't downloaded on this iPhone yet. Open the Translate Keys app, go to Languages, and tap Download next to \(name). You only need to do this once."
+        case .unsupported:
+            return "Apple's on-device translation can't translate English into this language on this iPhone. Pick a different language."
+        case .failed(let detail):
+            return "The translation didn't work (\(detail)). Nothing in your message was changed. Tap Try again."
+        }
+    }
 }
 
-/// One language the phone can translate English into.
-struct TargetLanguage: Identifiable, Hashable {
-    enum Readiness {
-        case ready          // the language is downloaded and works offline
-        case needsDownload  // Apple supports it, but it must be downloaded first
-    }
+enum TranslationService {
+    /// Translates English text into the chosen language.
+    /// Uses Apple's on-device Translation framework for built-in languages,
+    /// and routes Moroccan Darija ("ary") over HTTPS (requires Full Access).
+    static func translate(_ text: String, to target: TargetLanguage) async throws -> String {
+        let cleaned = text.trimmed
+        guard !cleaned.isEmpty else { throw TranslationFailure.emptyText }
 
-    let id: String                  // for example "es-MX"
-    let language: Locale.Language
-    let englishName: String         // for example "Spanish (Mexico)"
-    let nativeName: String          // for example "español (México)"
-    let readiness: Readiness
-}
+        // Route Moroccan Darija through the online endpoint.
+        if target.id == LanguageCatalog.moroccanDarija.id {
+            return try await translateDarijaOnline(cleaned)
+        }
 
-enum LanguageCatalog {
-    /// We always translate FROM English.
-    static let english = Locale.Language(identifier: "en")
-
-    /// Builds an identifier such as "es-MX" or "zh-Hans" from the pieces Apple gives us.
-    static func identifier(for language: Locale.Language) -> String {
-        var parts: [String] = []
-        if let code = language.languageCode?.identifier { parts.append(code) }
-        if let script = language.script?.identifier { parts.append(script) }
-        if let region = language.region?.identifier { parts.append(region) }
-        return parts.joined(separator: "-")
-    }
-
-    private static func name(of id: String, in locale: Locale) -> String {
-        locale.localizedString(forIdentifier: id) ?? id
-    }
-
-    /// Asks the iPhone which languages Apple Translation supports, and which are downloaded.
-    /// Languages Apple says it can't translate from English are left out on purpose,
-    /// so the keyboard never claims support it doesn't have.
-    static func load() async -> [TargetLanguage] {
+        // Check first, so we can give a clear message instead of a vague system error.
         let availability = LanguageAvailability()
-        let supported = await availability.supportedLanguages
+        let status = await availability.status(from: LanguageCatalog.english, to: target.language)
+        switch status {
+        case .installed:
+            break
+        case .supported:
+            throw TranslationFailure.notDownloaded(target.englishName)
+        default:
+            throw TranslationFailure.unsupported
+        }
 
-        var found: [TargetLanguage] = []
-        var seen = Set<String>()
-
-        for language in supported {
-            if language.languageCode?.identifier == "en" { continue }
-
-            let id = identifier(for: language)
-            if id.isEmpty || seen.contains(id) { continue }
-            seen.insert(id)
-
-            let status = await availability.status(from: english, to: language)
-            let readiness: TargetLanguage.Readiness
-            switch status {
-            case .installed:
-                readiness = .ready
-            case .supported:
-                readiness = .needsDownload
-            default:
-                continue
-            }
-
-            found.append(
-                TargetLanguage(
-                    id: id,
-                    language: language,
-                    englishName: name(of: id, in: Locale(identifier: "en")),
-                    nativeName: name(of: id, in: Locale(identifier: id)),
-                    readiness: readiness
-                )
+        let session: TranslationSession
+        if #available(iOS 26.4, *) {
+            // "High fidelity" uses Apple's newer models when this iPhone has them,
+            // and falls back to the classic model when it doesn't.
+            session = TranslationSession(
+                installedSource: LanguageCatalog.english,
+                target: target.language,
+                preferredStrategy: .highFidelity
+            )
+        } else {
+            session = TranslationSession(
+                installedSource: LanguageCatalog.english,
+                target: target.language
             )
         }
 
-        // If two entries would show the same name, add the code so variants are clearly labeled.
-        let duplicateNames = Dictionary(grouping: found, by: { $0.englishName })
-            .filter { $0.value.count > 1 }
-            .keys
-        let labeled = found.map { item -> TargetLanguage in
-            guard duplicateNames.contains(item.englishName) else { return item }
-            return TargetLanguage(
-                id: item.id,
-                language: item.language,
-                englishName: "\(item.englishName) [\(item.id)]",
-                nativeName: item.nativeName,
-                readiness: item.readiness
-            )
+        let response = try await session.translate(cleaned)
+        return response.targetText
+    }
+
+    /// Translates English text into Moroccan Darija (ary) via Google's translation endpoint.
+    private static func translateDarijaOnline(_ text: String) async throws -> String {
+        var components = URLComponents(string: "https://googleapis.com")
+        components?.queryItems = [
+            URLQueryItem(name: "client", value: "gtx"),
+            URLQueryItem(name: "sl", value: "en"),
+            URLQueryItem(name: "tl", value: "ary"),
+            URLQueryItem(name: "dt", value: "t"),
+            URLQueryItem(name: "q", value: text)
+        ]
+
+        guard let url = components?.url else {
+            throw TranslationFailure.failed("invalid translation URL")
         }
 
-        return labeled.sorted {
-            $0.englishName.localizedCaseInsensitiveCompare($1.englishName) == .orderedAscending
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 10
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            throw TranslationFailure.failed("HTTP \(http.statusCode)")
         }
+
+        // Response structure: [ [ ["translated chunk", "original chunk", ...], ... ], ... ]
+        guard
+            let root = try JSONSerialization.jsonObject(with: data) as? [Any],
+            let sentences = root.first as? [Any]
+        else {
+            throw TranslationFailure.failed("unexpected response format")
+        }
+
+        let translated = sentences
+            .compactMap { ($0 as? [Any])?.first as? String }
+            .joined()
+            .trimmed
+
+        guard !translated.isEmpty else {
+            throw TranslationFailure.failed("empty translation returned")
+        }
+
+        return translated
+    }
+
+    /// Turns any error into a message a person can act on.
+    static func classify(_ error: Error, languageName: String) -> TranslationFailure {
+        if let known = error as? TranslationFailure { return known }
+
+        // Apple's error names aren't something we want to depend on, so we look at the text.
+        let description = String(describing: error).lowercased()
+        if description.contains("notinstalled") || description.contains("not installed") {
+            return .notDownloaded(languageName)
+        }
+        if description.contains("unsupported") {
+            return .unsupported
+        }
+        if description.contains("nothingtotranslate") {
+            return .emptyText
+        }
+        return .failed(error.localizedDescription)
     }
 }

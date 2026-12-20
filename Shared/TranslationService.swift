@@ -49,8 +49,6 @@ enum TranslationService {
 
         let session: TranslationSession
         if #available(iOS 26.4, *) {
-            // "High fidelity" uses Apple's newer models when this iPhone has them,
-            // and falls back to the classic model when it doesn't.
             session = TranslationSession(
                 installedSource: LanguageCatalog.english,
                 target: target.language,
@@ -69,8 +67,11 @@ enum TranslationService {
 
     /// Translates English text into Moroccan Darija (ary) via Google's translation endpoint.
     private static func translateDarijaOnline(_ text: String) async throws -> String {
-        var components = URLComponents(string: "https://googleapis.com")
-        components?.queryItems = [
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = "https://googleapis.com"
+        components.path = "/translate_a/single"
+        components.queryItems = [
             URLQueryItem(name: "client", value: "gtx"),
             URLQueryItem(name: "sl", value: "en"),
             URLQueryItem(name: "tl", value: "ary"),
@@ -78,7 +79,7 @@ enum TranslationService {
             URLQueryItem(name: "q", value: text)
         ]
 
-        guard let url = components?.url else {
+        guard let url = components.url else {
             throw TranslationFailure.failed("invalid translation URL")
         }
 
@@ -90,7 +91,6 @@ enum TranslationService {
             throw TranslationFailure.failed("HTTP \(http.statusCode)")
         }
 
-        // Response structure: [ [ ["translated chunk", "original chunk", ...], ... ], ... ]
         guard
             let root = try JSONSerialization.jsonObject(with: data) as? [Any],
             let sentences = root.first as? [Any]
@@ -114,7 +114,6 @@ enum TranslationService {
     static func classify(_ error: Error, languageName: String) -> TranslationFailure {
         if let known = error as? TranslationFailure { return known }
 
-        // Apple's error names aren't something we want to depend on, so we look at the text.
         let description = String(describing: error).lowercased()
         if description.contains("notinstalled") || description.contains("not installed") {
             return .notDownloaded(languageName)

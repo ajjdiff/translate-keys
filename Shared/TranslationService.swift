@@ -23,11 +23,17 @@ enum TranslationFailure: Error {
 }
 
 enum TranslationService {
-    /// Translates English text into the chosen language, entirely on the iPhone.
-    /// Nothing is sent over the internet.
+    /// Translates English text into the chosen language.
+    /// Uses Apple's on-device Translation framework for built-in languages,
+    /// and routes Moroccan Darija ("ary") over HTTPS (requires Full Access).
     static func translate(_ text: String, to target: TargetLanguage) async throws -> String {
         let cleaned = text.trimmed
         guard !cleaned.isEmpty else { throw TranslationFailure.emptyText }
+
+        // Route Moroccan Darija through the online endpoint.
+        if target.id == LanguageCatalog.moroccanDarija.id {
+            return try await translateDarijaOnline(cleaned)
+        }
 
         // Check first, so we can give a clear message instead of a vague system error.
         let availability = LanguageAvailability()
@@ -59,6 +65,49 @@ enum TranslationService {
 
         let response = try await session.translate(cleaned)
         return response.targetText
+    }
+
+    /// Translates English text into Moroccan Darija (ary) via Google's translation endpoint.
+    private static func translateDarijaOnline(_ text: String) async throws -> String {
+        var components = URLComponents(string: "https://googleapis.com")
+        components?.queryItems = [
+            URLQueryItem(name: "client", value: "gtx"),
+            URLQueryItem(name: "sl", value: "en"),
+            URLQueryItem(name: "tl", value: "ary"),
+            URLQueryItem(name: "dt", value: "t"),
+            URLQueryItem(name: "q", value: text)
+        ]
+
+        guard let url = components?.url else {
+            throw TranslationFailure.failed("invalid translation URL")
+        }
+
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 10
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            throw TranslationFailure.failed("HTTP \(http.statusCode)")
+        }
+
+        // Response structure: [ [ ["translated chunk", "original chunk", ...], ... ], ... ]
+        guard
+            let root = try JSONSerialization.jsonObject(with: data) as? [Any],
+            let sentences = root.first as? [Any]
+        else {
+            throw TranslationFailure.failed("unexpected response format")
+        }
+
+        let translated = sentences
+            .compactMap { ($0 as? [Any])?.first as? String }
+            .joined()
+            .trimmed
+
+        guard !translated.isEmpty else {
+            throw TranslationFailure.failed("empty translation returned")
+        }
+
+        return translated
     }
 
     /// Turns any error into a message a person can act on.

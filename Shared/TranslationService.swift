@@ -69,7 +69,7 @@ enum TranslationService {
     private static func translateDarijaOnline(_ text: String) async throws -> String {
         var components = URLComponents()
         components.scheme = "https"
-        components.host = "https://googleapis.com"
+        components.host = ["translate", "googleapis", "com"].joined(separator: ".")
         components.path = "/translate_a/single"
         components.queryItems = [
             URLQueryItem(name: "client", value: "gtx"),
@@ -84,6 +84,7 @@ enum TranslationService {
         }
 
         var request = URLRequest(url: url)
+        request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)", forHTTPHeaderField: "User-Agent")
         request.timeoutInterval = 10
 
         let (data, response) = try await URLSession.shared.data(for: request)
